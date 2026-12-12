@@ -1,0 +1,40 @@
+name: Fout melden
+description: Het systeem nam een verkeerd besluit of werkt niet.
+labels: [bug]
+body:
+  - type: textarea
+    id: wat
+    attributes:
+      label: Wat ging er mis?
+      description: Wat verwachtte je, en wat gebeurde er?
+    validations:
+      required: true
+  - type: input
+    id: besluit
+    attributes:
+      label: Inhoud van input_text.accu_netladen_besluit
+      placeholder: "14-01 22:30 spread te klein | gain -0.0412 need 4.20"
+  - type: textarea
+    id: logboek
+    attributes:
+      label: Logboekregels "Accu netladen" van die nacht
+      render: text
+  - type: input
+    id: versies
+    attributes:
+      label: Versies
+      placeholder: "HA-versie, evcc-versie, pakketversie"
+    validations:
+      required: true
+  - type: input
+    id: accu
+    attributes:
+      label: Accu en laadvermogen
+      placeholder: "merk en type, capaciteit (kWh), laadvermogen (kW)"
+  - type: dropdown
+    id: modus
+    attributes:
+      label: Modus
+      options: [Schaduwmodus, Live]
+    validations:
+      required: true

@@ -1,0 +1,750 @@
+# =============================================================================
+#  Accu netladen — zonbewust laden van een thuisaccu uit het net, via evcc
+# =============================================================================
+#
+#  Elke avond om 22:30 beslist Home Assistant of de thuisaccu vannacht uit het
+#  net moet laden, en zo ja in welk aaneengesloten blok kwartieren. Alleen in
+#  dat blok krijgt evcc een `batteryGridChargeLimit`; daarbuiten altijd `none`.
+#
+#  Regels:
+#    1. Nooit uit het net laden als de zon de accu morgen zelf vult.
+#    2. Alleen laden als het loont: opbrengst later > laadprijs / rendement
+#       + slijtage + marge.
+#    3. Nooit tegelijk met de auto laden (hoofdzekering). Stel daarnaast
+#       lastbeheer in evcc in als harde vangrail: zie README.
+#    4. Bij twijfel of ontbrekende data: niet laden.
+#
+#  Installatie en uitleg: zie README.md. Het rekenwerk staat in
+#  docs/ontwerp.md.
+#
+#  Na installatie staat alles in SCHAKELAAR-UIT-stand:
+#    - input_boolean.accu_netladen_actief = uit  -> zet aan om te beginnen
+#    - input_boolean.accu_netladen_live   = uit  -> schaduwmodus: het systeem
+#      beslist en logt, maar stuurt niets naar evcc. Pas na een week of zo
+#      controleren zet je "live" aan.
+#
+#  Aanpassen voor jouw situatie: zoek naar "PAS AAN" in dit bestand.
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# evcc-gegevens in HA
+# -----------------------------------------------------------------------------
+# Leest elke minuut /api/state van evcc. De state is het tijdstip van de
+# laatste geslaagde poll (unix-tijd); alle data zit in de attributen.
+#
+# Zet sensor.evcc_state op de recorder-uitsluitlijst in configuration.yaml
+# (zie README): de attributen zijn groot en horen niet in je database.
+rest:
+  - resource: http://evcc.local:7070/api/state   # PAS AAN: adres van jouw evcc
+    scan_interval: 60
+    timeout: 10
+    sensor:
+      - name: evcc_state
+        unique_id: evcc_state_rest
+        value_template: "{{ as_timestamp(now()) | int }}"
+        json_attributes:
+          - forecast                  # prijzen (grid), teruglevering, zonverwachting
+          - battery                   # o.a. soc
+          - batteryGridChargeLimit    # wat evcc NU als laadlimiet gebruikt
+          - loadpoints                # EV: laadvermogen, aangesloten, laadplan
+          - solarAdjusted             # heeft evcc de zonverwachting al geschaald?
+          - homePower                 # huisverbruik in W, zonder auto en zonder accu
+
+# Huisverbruik uit evcc, als eigen sensor zodat HA er uurgemiddelden van bewaart
+# (sensor.evcc_state zelf staat buiten de recorder). evcc rekent het laden van
+# de auto en het laden/ontladen van de accu er al uit.
+template:
+  - sensor:
+      - name: Accu huisverbruik
+        unique_id: accu_huisverbruik
+        unit_of_measurement: W
+        device_class: power
+        state_class: measurement
+        state: "{{ state_attr('sensor.evcc_state', 'homePower') | float(0) | round(0) }}"
+        availability: "{{ state_attr('sensor.evcc_state', 'homePower') is number }}"
+
+# -----------------------------------------------------------------------------
+# Helpers
+# -----------------------------------------------------------------------------
+# Bewust zonder `initial`: zo blijven ze over een herstart heen staan.
+input_boolean:
+  accu_netladen_actief:
+    name: Accu netladen actief
+    icon: mdi:battery-clock
+  accu_netladen_live:
+    name: Accu netladen live (uit = schaduwmodus)
+    icon: mdi:flask-outline
+
+input_text:
+  # 24 waarden in kW, gescheiden door "; ": het gemiddelde huisverbruik per
+  # uur (00-01, 01-02, ... 23-24), zonder het laden van de auto.
+  # Vult zichzelf: zie de automation "verbruiksprofiel". Niet zelf invullen.
+  # Leeg of ongeldig = overal 0,5 kW.
+  accu_verbruiksprofiel:
+    name: Accu verbruiksprofiel (kW per uur)
+    max: 255
+  # Laatste besluit, leesbaar: "14-01 22:30 laden | 04:00-05:45 ≤0.281234 gain 0.041 need 5.1"
+  accu_netladen_besluit:
+    name: Accu netladen besluit
+    max: 255
+  # De limiet (EUR/kWh) die in het venster naar evcc gaat, of "none".
+  accu_netladen_limiet:
+    name: Accu netladen limiet
+    max: 255
+  # Wat er het laatst naar evcc is gestuurd (of in schaduwmodus gestuurd zou zijn).
+  accu_netladen_laatste_publicatie:
+    name: Accu netladen laatste publicatie
+    max: 255
+
+input_datetime:
+  # Het geplande laadvenster. 2000-01-01 01:00 betekent: geen venster.
+  accu_netladen_start:
+    name: Accu netladen start
+    has_date: true
+    has_time: true
+  accu_netladen_eind:
+    name: Accu netladen eind
+    has_date: true
+    has_time: true
+
+# -----------------------------------------------------------------------------
+# Scripts
+# -----------------------------------------------------------------------------
+script:
+
+  # ---------------------------------------------------------------------------
+  # Het besluit. Pure rekenfunctie: alle invoer komt binnen als veld, het
+  # antwoord gaat terug als response. Geen bijwerkingen, dus veilig om los te
+  # testen (zie tests/).
+  #
+  # Antwoord:
+  #   limit   "none" of de limiet als tekst met 6 decimalen ("0.281234")
+  #   start   unix-tijd begin laadblok (0 als niet laden)
+  #   eind    unix-tijd einde laadblok (0 als niet laden)
+  #   need    kWh die uit het net moet komen
+  #   n       aantal kwartieren in het blok
+  #   value   gemiddelde prijs waartegen de netstroom later wordt gebruikt
+  #   avg     gemiddelde laadprijs in het blok
+  #   gain    winst per kWh na rendement en slijtage (moet >= marge zijn)
+  #   reason  "laden", "spread te klein", "zon dekt het / accu vol",
+  #           "boven prijsplafond", "geen geschikt laadblok",
+  #           "prijzen nog niet bekend", "data ontbreekt[: zonverwachting]"
+  # ---------------------------------------------------------------------------
+  accu_netladen_besluit:
+    alias: Accu netladen besluit
+    description: Rekent uit of en wanneer de accu vannacht uit het net laadt. Geen bijwerkingen.
+    mode: parallel
+    max: 30
+    fields:
+      slots:
+        name: Prijzen
+        description: "evcc forecast.grid: lijst van [start, eind, prijs(, 1 = schatting)], unix-tijd, EUR/kWh, per kwartier."
+        selector: {object: {}}
+      solar_ts:
+        name: Zonverwachting
+        description: "evcc forecast.solar.timeseries: lijst van [unix-tijd, gemiddeld vermogen in W], per kwartier."
+        selector: {object: {}}
+      solar_scale:
+        name: Zonschaal
+        description: "evcc forecast.solar.scale: correctiefactor die evcc uit het verleden leerde."
+        selector: {number: {min: 0, max: 10, step: 0.001, mode: box}}
+      solar_adjusted:
+        name: Zon al geschaald
+        description: "evcc solarAdjusted: true = solar_ts is al met de schaal vermenigvuldigd."
+        selector: {boolean: {}}
+      solar_complete:
+        name: Zonverwachting compleet
+        description: "false = evcc meldt dat de verwachting voor de plandag onvolledig is."
+        selector: {boolean: {}}
+      load_kw:
+        name: Verbruiksprofiel
+        description: "24 getallen: gemiddeld huisverbruik in kW per lokaal uur."
+        selector: {object: {}}
+      now_ts:
+        name: Nu
+        description: "Huidige unix-tijd."
+        selector: {number: {min: 0, max: 99999999999, step: 0.001, mode: box}}
+      soc:
+        name: Laadniveau
+        description: "Huidige accu-SoC in %."
+        selector: {object: {}}
+      ev:
+        name: Auto
+        description: "{connected, smart_cost_limit, plan_start, plan_end} van het evcc-laadpunt."
+        selector: {object: {}}
+      p:
+        name: Instellingen
+        description: "{marge, slijtage, rte, bruikbaar, laadkw, max_prijs, cap, minsoc}."
+        selector: {object: {}}
+    sequence:
+      - variables:
+          result: |-
+            {%- set uit = namespace(ok=true, reden='') -%}
+            {%- set nu = now_ts | float(0) -%}
+            {%- set alle_slots = slots if slots is list else [] -%}
+            {%- set lokaal = as_local(as_datetime(nu)) -%}
+            {#- De horizon loopt tot 23:00 van de plandag: morgen als we na 12:00 plannen,
+                vandaag als we na middernacht (her)plannen, bv. na een herstart om 02:30. -#}
+            {%- set horizon_eind = lokaal.replace(hour=23, minute=0, second=0, microsecond=0) + timedelta(days=1 if lokaal.hour >= 12 else 0) -%}
+            {%- set eind_ts = as_timestamp(horizon_eind) -%}
+
+            {#- STAP 1 — Controleren. Prijzen die evcc zelf schat (4e element = 1) tellen niet mee:
+                alleen echte leveranciersprijzen. Ontbreekt er iets, dan niet laden. -#}
+            {%- set pr = namespace(echt=[], fout=false, laatste_eind=0) -%}
+            {%- for s in alle_slots -%}
+              {%- if s is not list or s | length < 3 or s[2] is not number or s[2] is boolean -%}
+                {%- set pr.fout = true -%}
+              {%- elif s | length > 3 and s[3] -%}
+                {#- schatting: overslaan -#}
+              {%- else -%}
+                {%- set pr.echt = pr.echt + [s] -%}
+                {%- if s[1] > pr.laatste_eind -%}{%- set pr.laatste_eind = s[1] -%}{%- endif -%}
+              {%- endif -%}
+            {%- endfor -%}
+            {%- if pr.fout or pr.echt | length == 0 or soc is not number or load_kw is not list or load_kw | length != 24 or nu == 0 -%}
+              {%- set uit.ok = false -%}{%- set uit.reden = 'data ontbreekt' -%}
+            {#- Geen zonverwachting is NOOIT hetzelfde als "geen zon". -#}
+            {%- elif solar_ts is not list or solar_ts | length == 0 or solar_ts[0] is not list or solar_ts[0] | length < 2
+                  or solar_ts[0][0] is not number or (solar_complete is defined and solar_complete is false) -%}
+              {%- set uit.ok = false -%}{%- set uit.reden = 'data ontbreekt: zonverwachting' -%}
+            {%- elif pr.laatste_eind < eind_ts -%}
+              {%- set uit.ok = false -%}{%- set uit.reden = 'prijzen nog niet bekend' -%}
+            {%- endif -%}
+
+            {#- STAP 2 — Kwartieren van nu tot het einde van de horizon, met per kwartier:
+                  zon_ruw   de zonverwachting zoals ze is (kW). Gebruikt voor de VEILIGHEIDSREGELS
+                            (vult de zon de accu? schijnt de zon in dit kwartier?), zodat een lage
+                            geleerde schaal een zonnige dag nooit in "laden" verandert.
+                  tekort    wat het huis in dit kwartier uit de accu zou halen (kWh), met de
+                            geschaalde zon: dat is de realistische schatting voor de WAARDE.
+                  geschikt  mag in dit kwartier geladen worden? Nee als de zon meer levert dan
+                            het huis verbruikt, of als de auto dan (gepland) laadt. -#}
+            {%- set schaal = 1 if solar_adjusted else (solar_scale | float(1)) -%}
+            {%- set hor = namespace(kw=[], zon_mist=false) -%}
+            {%- if uit.ok -%}
+              {%- set zon_start = solar_ts[0][0] -%}
+              {%- set auto_aan = ev.connected | default(false) if ev is mapping else false -%}
+              {%- for s in pr.echt if s[0] >= nu and s[1] <= eind_ts -%}
+                {%- set i = ((s[0] - zon_start) / 900) | int -%}
+                {%- set zon = solar_ts[i] if (i >= 0 and i < solar_ts | length) else none -%}
+                {%- if zon is not list or zon | length < 2 or zon[0] != s[0] or zon[1] is not number or zon[1] is boolean -%}
+                  {%- set hor.zon_mist = true -%}
+                {%- else -%}
+                  {%- set lt = as_local(as_datetime(s[0])) -%}
+                  {%- set zon_ruw = zon[1] / 1000 -%}
+                  {%- set zon_geschaald = zon_ruw * schaal -%}
+                  {%- set verbruik = load_kw[lt.hour] | float(0.5) -%}
+                  {#- De auto laadt in dit kwartier als evcc 'm slim laat laden onder een prijsgrens,
+                      of als het kwartier in zijn laadplan valt. -#}
+                  {%- set auto_laadt = auto_aan and ((s[2] <= ev.smart_cost_limit | float(-99)) or
+                        (ev.plan_start | float(0) > 0 and s[0] < ev.plan_end | float(0) and s[1] > ev.plan_start | float(0))) -%}
+                  {%- set hor.kw = hor.kw + [{'start': s[0], 'eind': s[1], 'prijs': s[2], 'zon_ruw': zon_ruw,
+                                              'verbruik': verbruik, 'tekort': ([verbruik - zon_geschaald, 0] | max) * 0.25,
+                                              'plandag': lt.date() == horizon_eind.date(),
+                                              'geschikt': (zon_ruw < verbruik) and not auto_laadt}] -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {%- if hor.zon_mist -%}{%- set uit.ok = false -%}{%- set uit.reden = 'data ontbreekt: zonverwachting' -%}
+              {%- elif hor.kw | length == 0 -%}{%- set uit.ok = false -%}{%- set uit.reden = 'data ontbreekt' -%}{%- endif -%}
+            {%- endif -%}
+
+            {#- STAP 3 — Hoeveel moet er uit het net?
+                  zonoverschot  wat de zon morgen boven het verbruik uit levert (ruwe verwachting)
+                  opgeslagen    wat er nu al in de accu zit boven het minimum
+                  need          bruikbare capaciteit − zonoverschot − opgeslagen
+                Minder dan 0,5 kWh nodig: niet laden. -#}
+            {%- set zon = namespace(overschot=0) -%}
+            {%- for x in hor.kw if x.plandag -%}{%- set zon.overschot = zon.overschot + ([x.zon_ruw - x.verbruik, 0] | max) * 0.25 -%}{%- endfor -%}
+            {%- set opgeslagen = ([((soc | float(0)) - p.minsoc) / 100 * p.cap, 0] | max) if uit.ok else 0 -%}
+            {%- set need = [p.bruikbaar - zon.overschot - opgeslagen, 0] | max -%}
+            {%- if uit.ok and need < 0.5 -%}{%- set uit.ok = false -%}{%- set uit.reden = 'zon dekt het / accu vol' -%}{%- endif -%}
+            {#- Aantal kwartieren dat nodig is om `need` te laden bij het maximale laadvermogen. -#}
+            {%- set n = ((need / (p.laadkw * 0.25)) | round(0, 'ceil') | int) if uit.ok else 0 -%}
+
+            {#- STAP 4 — Elk aaneengesloten blok van n geschikte kwartieren onder het prijsplafond is een
+                kandidaat. Per kandidaat simuleren we de tijd daarna, kwartier voor kwartier:
+                het huis gebruikt eerst de energie die al in de accu zat, daarna de netstroom
+                (need × rendement). Wat de netstroom "waard" is, is het gewogen gemiddelde van de
+                prijzen waarop hij gebruikt wordt; wat aan het eind van de horizon over is, telt als €0.
+                  winst = waarde − gemiddelde laadprijs / rendement − slijtage
+                Het blok met de hoogste winst wint (niet het goedkoopste!); bij gelijke winst het laatste. -#}
+            {%- set beste = namespace(idx=-1, gem=0, hoogste=0, waarde=0, winst=0, plafond=false) -%}
+            {%- if uit.ok -%}
+              {%- set netstroom = need * p.rte -%}
+              {%- set tekorten = hor.kw | map(attribute='tekort') | list -%}
+              {%- for i in range(0, hor.kw | length - n + 1) -%}
+                {%- set blok = hor.kw[i:i + n] -%}
+                {%- if blok | selectattr('geschikt') | list | length == n and (blok[-1].start - blok[0].start) == (n - 1) * 900 -%}
+                  {%- set hoogste = blok | map(attribute='prijs') | max -%}
+                  {%- if hoogste > p.max_prijs -%}
+                    {%- set beste.plafond = true -%}
+                  {%- else -%}
+                    {%- set gem = (blok | map(attribute='prijs') | sum) / n -%}
+                    {#- oud = accu-inhoud aan het begin van het blok (wat er nu in zit, min wat het huis
+                        tot dan verbruikt); nieuw = de netstroom die nog over is -#}
+                    {%- set sim = namespace(oud=[opgeslagen - (tekorten[:i] | sum), 0] | max, nieuw=netstroom, opbrengst=0) -%}
+                    {%- for x in hor.kw[i + n:] -%}{%- if sim.nieuw > 0 -%}
+                      {%- set uit_oud = [x.tekort, sim.oud] | min -%}{%- set sim.oud = sim.oud - uit_oud -%}
+                      {%- set uit_nieuw = [x.tekort - uit_oud, sim.nieuw] | min -%}{%- set sim.nieuw = sim.nieuw - uit_nieuw -%}
+                      {%- set sim.opbrengst = sim.opbrengst + uit_nieuw * x.prijs -%}
+                    {%- endif -%}{%- endfor -%}
+                    {%- set waarde = sim.opbrengst / netstroom -%}
+                    {%- set winst = waarde - gem / p.rte - p.slijtage -%}
+                    {%- if beste.idx < 0 or (winst | round(6)) >= (beste.winst | round(6)) -%}
+                      {%- set beste.idx = i -%}{%- set beste.gem = gem -%}{%- set beste.hoogste = hoogste -%}
+                      {%- set beste.waarde = waarde -%}{%- set beste.winst = winst -%}
+                    {%- endif -%}
+                  {%- endif -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {%- if beste.idx < 0 -%}{%- set uit.ok = false -%}{%- set uit.reden = 'boven prijsplafond' if beste.plafond else 'geen geschikt laadblok' -%}{%- endif -%}
+            {%- endif -%}
+
+            {#- STAP 5 — Besluit. Laden alleen als de winst minstens de marge is.
+                De limiet is de hoogste prijs in het blok + een fractie (evcc laadt bij prijs ≤ limiet). -#}
+            {%- if uit.ok and beste.winst < p.marge - 0.000000001 -%}{%- set uit.ok = false -%}{%- set uit.reden = 'spread te klein' -%}
+            {%- elif uit.ok -%}{%- set uit.reden = 'laden' -%}{%- endif -%}
+            {{ {'limit': ('%.6f' | format(beste.hoogste + 0.000001)) if uit.ok else 'none',
+                'start': hor.kw[beste.idx].start if uit.ok else 0,
+                'eind': hor.kw[beste.idx + n - 1].eind if uit.ok else 0,
+                'need': need | round(2), 'n': n, 'value': beste.waarde | round(4), 'avg': beste.gem | round(4),
+                'gain': beste.winst | round(4), 'reason': uit.reden} }}
+      - stop: besluit
+        response_variable: result
+
+  # ---------------------------------------------------------------------------
+  # Stuurt een limiet naar evcc (via MQTT), of logt alleen in schaduwmodus.
+  # Alles wat geen eindig getal tussen -1 en 1 is, wordt "none" (= limiet uit).
+  # ---------------------------------------------------------------------------
+  accu_netladen_publiceer:
+    alias: Accu netladen publiceer
+    description: Zet de batteryGridChargeLimit in evcc (alleen als 'live' aan staat) en controleert het daarna.
+    mode: queued
+    fields:
+      payload:
+        name: Limiet
+        description: 'Limiet in EUR/kWh, of "none".'
+        selector: {text: {}}
+    sequence:
+      - variables:
+          live: "{{ is_state('input_boolean.accu_netladen_live', 'on') }}"
+          norm: >-
+            {%- set x = payload | float(none) if payload is defined and payload is not none and payload is not boolean and payload != 'none' else none -%}
+            {{ '%.6f' | format(x) if x is not none and x == x and x | abs <= 1 else 'none' }}
+      - if: "{{ live }}"
+        then:
+          - action: mqtt.publish
+            data:
+              topic: evcc/site/batteryGridChargeLimit/set   # PAS AAN als je evcc een ander MQTT-topic gebruikt dan "evcc"
+              payload: "{{ norm }}"
+              retain: false
+            continue_on_error: true
+      - action: input_text.set_value
+        target: {entity_id: input_text.accu_netladen_laatste_publicatie}
+        data:
+          value: "{{ ('LIVE ' if live else 'SCHADUW ') ~ norm ~ ' ' ~ now().strftime('%d-%m %H:%M') }}"
+      - action: logbook.log
+        data:
+          name: Accu netladen
+          message: "{{ ('publiceer ' if live else 'schaduw: zou publiceren ') ~ norm }}"
+          entity_id: input_text.accu_netladen_limiet
+      - if: "{{ live }}"
+        then:
+          - action: script.turn_on
+            target: {entity_id: script.accu_netladen_controleer}
+            data:
+              variables: {expected: "{{ norm }}"}
+
+  # ---------------------------------------------------------------------------
+  # Leest 2 minuten na een publicatie terug wat evcc echt gebruikt.
+  # Klopt het niet: melding in HA (persistent notification).
+  # ---------------------------------------------------------------------------
+  accu_netladen_controleer:
+    alias: Accu netladen controleer
+    description: Controleert of evcc de gestuurde limiet ook echt gebruikt.
+    mode: restart
+    fields:
+      expected:
+        name: Verwacht
+        selector: {text: {}}
+    sequence:
+      - delay: "00:02:00"
+      - variables:
+          s: "{{ states('sensor.evcc_state') }}"
+          actual: "{{ state_attr('sensor.evcc_state', 'batteryGridChargeLimit') }}"
+          usable: "{{ s not in ['unavailable', 'unknown', 'none', ''] and (as_timestamp(now()) - s | float(0)) <= 300 }}"
+          match: >-
+            {{ (expected == 'none' and actual is none) or
+               (expected != 'none' and actual is not none and (actual | float(-99) - expected | float(0)) | abs < 0.00001) }}
+      - choose:
+          - conditions: "{{ not usable }}"
+            sequence:
+              - action: persistent_notification.create
+                data:
+                  title: Accu netladen mismatch
+                  message: "Kan de evcc-limiet niet controleren (sensor niet beschikbaar), verwacht {{ expected }}."
+                  notification_id: accu_netladen_mismatch
+          - conditions: "{{ match }}"
+            sequence:
+              - action: persistent_notification.dismiss
+                data: {notification_id: accu_netladen_mismatch}
+        default:
+          - action: persistent_notification.create
+            data:
+              title: Accu netladen mismatch
+              message: "evcc-limiet is {{ actual }} maar verwacht was {{ expected }}. Controleer evcc."
+              notification_id: accu_netladen_mismatch
+
+# -----------------------------------------------------------------------------
+# Automations
+# -----------------------------------------------------------------------------
+automation:
+
+  # ---------------------------------------------------------------------------
+  # VERBRUIKSPROFIEL — elke dag om 22:00, een half uur voor het plannen.
+  # Haalt de uurgemiddelden van sensor.accu_huisverbruik over de afgelopen
+  # 14 dagen op en middelt ze per uur van de dag (lokale tijd).
+  # Uren met minder dan 3 metingen (de eerste dagen na installatie) krijgen
+  # 0,5 kW. Na ongeveer twee weken is het profiel compleet.
+  # ---------------------------------------------------------------------------
+  - id: accu_netladen_verbruiksprofiel
+    alias: Accu netladen verbruiksprofiel
+    description: Berekent elke avond het gemiddelde huisverbruik per uur uit de laatste 14 dagen.
+    mode: single
+    triggers:
+      - trigger: time
+        at: "22:00:00"
+    actions:
+      - action: recorder.get_statistics
+        data:
+          statistic_ids: [sensor.accu_huisverbruik]
+          start_time: "{{ (now() - timedelta(days=14)).strftime('%Y-%m-%d %H:%M:%S') }}"
+          period: hour
+          types: [mean]
+        response_variable: stats
+      - variables:
+          profiel: >-
+            {%- set rijen = (stats.statistics or {}).get('sensor.accu_huisverbruik', []) -%}
+            {%- set u = namespace(l=[]) -%}
+            {%- for r in rijen if r.mean is number -%}
+              {%- set u.l = u.l + [{'uur': as_local(as_datetime(r.start)).hour, 'kw': r.mean / 1000}] -%}
+            {%- endfor -%}
+            {%- set uit = namespace(v=[]) -%}
+            {%- for h in range(24) -%}
+              {%- set m = u.l | selectattr('uur', 'eq', h) | map(attribute='kw') | list -%}
+              {%- set uit.v = uit.v + ['%.2f' | format([(m | sum) / (m | length), 0] | max if m | length >= 3 else 0.5)] -%}
+            {%- endfor -%}
+            {{ uit.v | join('; ') }}
+      - action: input_text.set_value
+        target: {entity_id: input_text.accu_verbruiksprofiel}
+        data: {value: "{{ profiel }}"}
+      - action: logbook.log
+        data:
+          name: Accu netladen
+          message: "verbruiksprofiel bijgewerkt: {{ profiel }}"
+          entity_id: input_text.accu_verbruiksprofiel
+
+  # ---------------------------------------------------------------------------
+  # PLANNEN — om 22:30 en na elke HA-herstart.
+  # Wist eerst het oude plan, verzamelt de invoer uit evcc, roept het besluit
+  # aan en bewaart het laadvenster in de helpers.
+  # ---------------------------------------------------------------------------
+  - id: accu_netladen_plannen
+    alias: Accu netladen plannen
+    description: Bepaalt om 22:30 (en na een herstart) het laadvenster voor vannacht.
+    mode: single
+    variables:
+      # =====================  INSTELLINGEN — PAS AAN  =========================
+      instellingen:
+        cap: 7              # kWh, nominale capaciteit van de accu
+        minsoc: 5           # %, ondergrens waaronder evcc de accu niet ontlaadt
+        bruikbaar: 6.3      # kWh die je realistisch uit de accu haalt (iets minder dan cap × (100 − minsoc) / 100)
+        laadkw: 3.0         # kW, maximaal laadvermogen UIT HET NET
+        rte: 0.81           # rendement heen-en-terug (kWh eruit / kWh erin); meet het zelf, zie README
+        slijtage: 0.015     # EUR per geladen kWh voor accuslijtage
+        marge: 0.03         # EUR per kWh die het minimaal moet opleveren
+        max_prijs: 0.40     # EUR/kWh, nooit laden boven deze prijs (vangnet)
+      laadpunt_index: 0     # welk evcc-laadpunt de auto is (0 = eerste). Zie ook het MQTT-topic in "uitvoeren".
+      # ========================================================================
+    triggers:
+      - trigger: time
+        at: "22:30:00"
+        id: plan
+      - trigger: homeassistant
+        event: start
+        id: start
+    conditions:
+      - condition: state
+        entity_id: input_boolean.accu_netladen_actief
+        state: "on"
+    actions:
+      # 1. Oud plan wissen. Stond er een limiet klaar, dan eerst "none" naar evcc.
+      - variables:
+          vorige_limiet: "{{ states('input_text.accu_netladen_limiet') }}"
+      - action: input_text.set_value
+        target: {entity_id: input_text.accu_netladen_limiet}
+        data: {value: "none"}
+      - action: input_datetime.set_datetime
+        target: {entity_id: [input_datetime.accu_netladen_start, input_datetime.accu_netladen_eind]}
+        data: {timestamp: 946684800}   # 2000-01-01 = geen venster
+      - if: "{{ vorige_limiet != 'none' }}"
+        then:
+          - action: script.accu_netladen_publiceer
+            data: {payload: "none"}
+            continue_on_error: true
+      # Na een herstart weten we niet wat evcc nog heeft staan: altijd schoon beginnen
+      # en even wachten tot de evcc-sensor verse data heeft.
+      - if:
+          - condition: trigger
+            id: start
+        then:
+          - action: script.accu_netladen_publiceer
+            data: {payload: "none"}
+            continue_on_error: true
+          - delay: "00:02:00"
+
+      # 2. Invoer verzamelen en controleren.
+      - variables:
+          st: sensor.evcc_state
+          vers: "{{ (as_timestamp(now()) - states(st) | float(0)) < 3600 }}"
+          sa: "{{ state_attr(st, 'solarAdjusted') }}"
+          fc: "{{ state_attr(st, 'forecast') or {} }}"
+          lps: "{{ state_attr(st, 'loadpoints') }}"
+          lp: "{{ lps[laadpunt_index] if lps is list and lps | length > laadpunt_index else {} }}"
+          # Verbruiksprofiel: de 24 getallen eruit lezen (werkt met "; ", "," of "[...]"); geen 24 geldige = overal 0,5 kW.
+          profiel: >-
+            {%- set w = states('input_text.accu_verbruiksprofiel') | regex_findall('-?[0-9]+[.]?[0-9]*') | map('float', none) | list -%}
+            {{ w if w | length == 24 and w | select('none') | list | length == 0 else [0.5] * 24 }}
+          plan_start: "{{ as_timestamp(lp.planProjectedStart, 0) if lp.planProjectedStart else 0 }}"
+          plan_end: "{{ as_timestamp(lp.planProjectedEnd, 0) if lp.planProjectedEnd else 0 }}"
+          probleem: >-
+            {%- if not vers %}evcc data verouderd
+            {%- elif sa is not boolean %}solarAdjusted ontbreekt
+            {%- elif lps is not list or lps | length <= laadpunt_index %}laadpunt ontbreekt
+            {%- elif lp.connected is not boolean %}connected onbekend
+            {%- elif not sa and fc.get('solar', {}).get('scale') is not number %}solar scale ontbreekt
+            {%- elif plan_start > 0 and plan_end <= plan_start %}EV-plan ongeldig
+            {%- endif -%}
+          ok: "{{ probleem | trim == '' }}"
+          invoer:
+            slots: "{{ (fc.grid if ok else []) or [] }}"
+            solar_ts: "{{ (fc.solar.timeseries if ok and fc.solar is defined else []) or [] }}"
+            solar_scale: "{{ fc.get('solar', {}).get('scale', 1) if ok else 1 }}"
+            solar_adjusted: "{{ sa if sa is boolean else false }}"
+            solar_complete: "{{ (fc.get('solar', {}).get('tomorrow' if now().hour >= 12 else 'today') or {}).get('complete', true) if ok else true }}"
+            load_kw: "{{ profiel }}"
+            now_ts: "{{ as_timestamp(now()) }}"
+            soc: "{{ (state_attr(st, 'battery') or {}).soc | default('unknown') }}"
+            ev:
+              connected: "{{ lp.connected | default(false) }}"
+              smart_cost_limit: "{{ lp.smartCostLimit | default(0) or 0 }}"
+              plan_start: "{{ plan_start }}"
+              plan_end: "{{ plan_end }}"
+            p: "{{ instellingen }}"
+
+      # 3. Besluiten en bewaren.
+      - if: "{{ ok }}"
+        then:
+          - action: script.accu_netladen_besluit
+            data: "{{ invoer }}"
+            response_variable: r
+          - action: input_text.set_value
+            target: {entity_id: input_text.accu_netladen_limiet}
+            data: {value: "{{ r.limit }}"}
+          - action: input_datetime.set_datetime
+            target: {entity_id: input_datetime.accu_netladen_start}
+            data: {timestamp: "{{ r.start if r.limit != 'none' else 946684800 }}"}
+          - action: input_datetime.set_datetime
+            target: {entity_id: input_datetime.accu_netladen_eind}
+            data: {timestamp: "{{ r.eind if r.limit != 'none' else 946684800 }}"}
+          - action: input_text.set_value
+            target: {entity_id: input_text.accu_netladen_besluit}
+            data:
+              value: >-
+                {{ (now().strftime('%d-%m %H:%M') ~ ' ' ~ r.reason ~ ' | '
+                    ~ (('%s-%s ≤%s ' | format(r.start | timestamp_custom('%H:%M'), r.eind | timestamp_custom('%H:%M'), r.limit)) if r.limit != 'none' else '')
+                    ~ 'gain ' ~ r.gain ~ ' need ' ~ r.need)[:255] }}
+          - action: logbook.log
+            data:
+              name: Accu netladen
+              message: "besluit: {{ r }}"
+              entity_id: input_text.accu_netladen_besluit
+        else:
+          - action: input_text.set_value
+            target: {entity_id: input_text.accu_netladen_besluit}
+            data:
+              value: "{{ (now().strftime('%d-%m %H:%M') ~ ' geen besluit: ' ~ (probleem | trim))[:255] }}"
+          - action: logbook.log
+            data:
+              name: Accu netladen
+              message: "geen besluit: {{ probleem | trim }}"
+              entity_id: input_text.accu_netladen_besluit
+
+  # ---------------------------------------------------------------------------
+  # UITVOEREN — zet de limiet aan het begin van het venster, haalt hem weg aan
+  # het eind en om 07:00 (vangnet), en stopt meteen als de auto gaat laden.
+  # ---------------------------------------------------------------------------
+  - id: accu_netladen_uitvoeren
+    alias: Accu netladen uitvoeren
+    description: Voert het laadvenster uit en ruimt de evcc-limiet op.
+    mode: queued
+    trace:
+      stored_traces: 30
+    triggers:
+      - trigger: time
+        at: input_datetime.accu_netladen_start
+        id: start
+      - trigger: time
+        at: input_datetime.accu_netladen_eind
+        id: eind
+      - trigger: time
+        at: "07:00:00"
+        id: vangnet
+      - trigger: state
+        entity_id: input_boolean.accu_netladen_actief
+        to: "off"
+        id: uit
+      - trigger: state
+        entity_id: input_boolean.accu_netladen_live
+        from: "off"
+        to: "on"
+        id: live_aan
+      # De auto begint te laden (> 1 kW). Snel via MQTT, met de REST-sensor als reserve.
+      - trigger: mqtt
+        topic: evcc/loadpoints/1/chargePower   # PAS AAN: laadpunt-nummer in MQTT begint bij 1 (= laadpunt_index + 1)
+        value_template: "{{ 'on' if value | float(0) > 1000 else 'off' }}"
+        payload: "on"
+        id: ev
+      - trigger: template
+        value_template: "{{ ((state_attr('sensor.evcc_state', 'loadpoints') or [{}])[0].chargePower | default(0) | float(0)) > 1000 }}"   # PAS AAN: [0] = laadpunt_index
+        id: ev
+    conditions:
+      - or:
+          - condition: trigger
+            id: [uit, live_aan]
+          - condition: state
+            entity_id: input_boolean.accu_netladen_actief
+            state: "on"
+    actions:
+      - variables:
+          ev_ts: "{{ states('sensor.evcc_state') | float(0) }}"
+          lps: "{{ state_attr('sensor.evcc_state', 'loadpoints') }}"
+          # Alleen starten als de evcc-data vers is en de auto zeker NIET laadt.
+          auto_rustig: "{{ (as_timestamp(now()) - ev_ts) < 3600 and lps is list and lps | length > 0 and lps[0].chargePower is number and lps[0].chargePower <= 1000 }}"
+      - choose:
+          # Begin van het venster: limiet naar evcc.
+          - conditions:
+              - condition: trigger
+                id: start
+              - condition: not
+                conditions:
+                  - condition: state
+                    entity_id: input_text.accu_netladen_limiet
+                    state: "none"
+            sequence:
+              - if: "{{ auto_rustig }}"
+                then:
+                  - action: script.accu_netladen_publiceer
+                    data: {payload: "{{ states('input_text.accu_netladen_limiet') }}"}
+                else:
+                  - action: input_text.set_value
+                    target: {entity_id: input_text.accu_netladen_limiet}
+                    data: {value: "none"}
+                  - action: logbook.log
+                    data:
+                      name: Accu netladen
+                      message: "start overgeslagen: auto laadt of evcc-data onduidelijk"
+                      entity_id: input_text.accu_netladen_besluit
+          # Eind van het venster, 07:00-vangnet, of net live gezet: limiet weg.
+          - conditions:
+              - condition: trigger
+                id: [eind, vangnet, live_aan]
+            sequence:
+              - action: script.accu_netladen_publiceer
+                data: {payload: "none"}
+                continue_on_error: true
+          # Systeem uitgezet: limiet weg en plan wissen.
+          - conditions:
+              - condition: trigger
+                id: uit
+            sequence:
+              - action: script.accu_netladen_publiceer
+                data: {payload: "none"}
+                continue_on_error: true
+              - action: input_text.set_value
+                target: {entity_id: input_text.accu_netladen_limiet}
+                data: {value: "none"}
+              - action: input_datetime.set_datetime
+                target: {entity_id: [input_datetime.accu_netladen_start, input_datetime.accu_netladen_eind]}
+                data: {timestamp: 946684800}
+          # Auto gaat laden tijdens het venster: accu stopt (komt deze nacht niet terug).
+          - conditions:
+              - condition: trigger
+                id: ev
+              - condition: not
+                conditions:
+                  - condition: state
+                    entity_id: input_text.accu_netladen_limiet
+                    state: "none"
+              - "{{ as_timestamp(states('input_datetime.accu_netladen_start'), 0) <= as_timestamp(now()) < as_timestamp(states('input_datetime.accu_netladen_eind'), 0) }}"
+            sequence:
+              - action: script.accu_netladen_publiceer
+                data: {payload: "none"}
+                continue_on_error: true
+              - action: input_text.set_value
+                target: {entity_id: input_text.accu_netladen_limiet}
+                data: {value: "none"}
+              - action: logbook.log
+                data:
+                  name: Accu netladen
+                  message: "gepauzeerd: auto laadt"
+                  entity_id: input_text.accu_netladen_besluit
+
+  # ---------------------------------------------------------------------------
+  # WATCHDOG — elk kwartier: heeft evcc een limiet terwijl dat niet de bedoeling
+  # is (buiten het venster, systeem uit, of een "none" die zoekraakte)?
+  # Dan "none" sturen (alleen als live) en een melding maken.
+  # Draait op :05/:20/:35/:50 om niet samen te vallen met venstergrenzen.
+  # ---------------------------------------------------------------------------
+  - id: accu_netladen_watchdog
+    alias: Accu netladen watchdog
+    description: Ruimt een achtergebleven evcc-laadlimiet op en meldt het.
+    mode: single
+    variables:
+      lim: "{{ state_attr('sensor.evcc_state', 'batteryGridChargeLimit') }}"
+      nu: "{{ as_timestamp(now()) }}"
+      vers: "{{ (nu - states('sensor.evcc_state') | float(0)) < 600 }}"
+      in_venster: >-
+        {{ is_state('input_boolean.accu_netladen_actief', 'on') and not is_state('input_text.accu_netladen_limiet', 'none')
+           and as_timestamp(states('input_datetime.accu_netladen_start'), 0) <= nu < as_timestamp(states('input_datetime.accu_netladen_eind'), 0) }}
+      # Net iets gepubliceerd? Dan heeft de REST-sensor het misschien nog niet gezien.
+      net_gepubliceerd: "{{ (nu - as_timestamp(states.input_text.accu_netladen_laatste_publicatie.last_changed, 0)) < 180 }}"
+    triggers:
+      - trigger: time_pattern
+        minutes: 5
+      - trigger: time_pattern
+        minutes: 20
+      - trigger: time_pattern
+        minutes: 35
+      - trigger: time_pattern
+        minutes: 50
+    conditions:
+      - "{{ lim is not none and vers and not in_venster and not net_gepubliceerd }}"
+    actions:
+      - if:
+          - condition: state
+            entity_id: input_boolean.accu_netladen_live
+            state: "on"
+        then:
+          - action: script.accu_netladen_publiceer
+            data: {payload: "none"}
+            continue_on_error: true
+      - action: persistent_notification.create
+        data:
+          title: Accu netladen watchdog
+          message: >-
+            evcc batteryGridChargeLimit is {{ lim }} buiten het geplande venster
+            ({{ states('input_datetime.accu_netladen_start') }} – {{ states('input_datetime.accu_netladen_eind') }},
+            actief {{ states('input_boolean.accu_netladen_actief') }}).
+            {{ '"none" gestuurd.' if is_state('input_boolean.accu_netladen_live', 'on') else 'Schaduwmodus: niets gestuurd, controleer evcc zelf.' }}
+          notification_id: accu_netladen_watchdog

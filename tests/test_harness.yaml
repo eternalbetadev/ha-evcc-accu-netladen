@@ -1,0 +1,52 @@
+# script.accu_netladen_test : rebuilds each fixture input from its compact spec (tests/compact.py),
+# runs script.accu_netladen_besluit, returns {name: {resp, chk}}.
+alias: Accu netladen test harness
+mode: single
+fields:
+  cases:
+    selector:
+      object: {}
+sequence:
+  - variables:
+      acc: {}
+  - repeat:
+      for_each: "{{ cases }}"
+      sequence:
+        - variables:
+            inp: >-
+              {%- set c = repeat.item -%}
+              {%- set ns = namespace(s=[], v=[]) -%}
+              {%- for i in range(c.slots.count) -%}
+                {%- set t = c.slots.first + i * c.slots.step -%}
+                {%- set pr = c.overrides[i | string] if (i | string) in c.overrides else c.prices[as_local(as_datetime(t)).hour] -%}
+                {%- set ns.s = ns.s + [[t, t + 900, pr] + ([1] if (c.est_from is not none and t >= c.est_from) else [])] -%}
+              {%- endfor -%}
+              {%- for i in range(c.solar.count) -%}
+                {%- set t = c.solar.first + i * 900 -%}
+                {%- set ns.v = ns.v + [[t, c.solar.w[as_local(as_datetime(t)).hour]]] -%}
+              {%- endfor -%}
+              {{ {'slots': ns.s, 'solar_ts': ns.v, 'solar_scale': c.solar_scale, 'solar_adjusted': c.solar_adjusted, 'solar_complete': c.solar_complete,
+                  'load_kw': c.load_kw, 'now_ts': c.now_ts, 'soc': c.soc, 'ev': c.ev, 'p': c.p} }}
+        - action: script.accu_netladen_besluit
+          data: "{{ inp }}"
+          response_variable: r
+        - variables:
+            chk: >-
+              {%- set a = namespace(sp=0, sip=0, est=0, nn=0, sw=0, siw=0) -%}
+              {%- for s in inp.slots -%}
+                {%- if s[2] is number and s[2] is not boolean -%}{%- set a.sp = a.sp + s[2] -%}{%- set a.sip = a.sip + loop.index0 * s[2] -%}
+                {%- else -%}{%- set a.nn = a.nn + 1 -%}{%- endif -%}
+                {%- if s | length > 3 and s[3] -%}{%- set a.est = a.est + 1 -%}{%- endif -%}
+              {%- endfor -%}
+              {%- for s in inp.solar_ts -%}{%- set a.sw = a.sw + s[1] -%}{%- set a.siw = a.siw + loop.index0 * s[1] -%}{%- endfor -%}
+              {{ {'n_slots': inp.slots | length, 'sum_p': a.sp, 'sum_ip': a.sip, 'n_est': a.est, 'n_nonnum': a.nn,
+                  'n_solar': inp.solar_ts | length, 'sum_w': a.sw, 'sum_iw': a.siw,
+                  'first': inp.slots[0][0] if inp.slots | length > 0 else none,
+                  'last': inp.slots[-1][0] if inp.slots | length > 0 else none,
+                  'soc': inp.soc, 'n_load': inp.load_kw | length, 'sum_load': inp.load_kw | sum,
+                  'load': inp.load_kw, 'ev': inp.ev, 'p': inp.p, 'now_ts': inp.now_ts, 'solar_scale': inp.solar_scale,
+                  'solar_adjusted': inp.solar_adjusted, 'solar_complete': inp.solar_complete} }}
+        - variables:
+            acc: "{{ acc | combine({repeat.item.name: {'resp': r, 'chk': chk}}) }}"
+  - stop: done
+    response_variable: acc
